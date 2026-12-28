@@ -346,14 +346,20 @@ tresult PLUGIN_API ClapAsVst3::process(Vst::ProcessData &data)
     silenceOutputBuffers(data);
     return kResultFalse;
   }
-  if (!_active || !_processing)
+
+  // Some hosts never call setProcessing(true) or ignore that it failed, so audio implies a start.
+  // A call that only carries parameters does not: CLAP can flush them while it is stopped.
+  const bool needsStart = _active && !_processing && _processAdapter->carriesAudio(data);
+  if (needsStart) _processing = _plugin->start_processing();
+
+  if (!_active || (needsStart && !_processing))
   {
     silenceOutputBuffers(data);
     return kNotInitialized;
   }
 
   auto thisFn = _plugin->AlwaysAudioThread();
-  _processEverCalled = true;
+  if (_processing) _processEverCalled = true;
 
   // this serves every flush requested so far, but not one that the plug-in requests meanwhile
   const bool flushRequested = _requestedFlush.exchange(false);
