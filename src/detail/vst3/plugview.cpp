@@ -23,7 +23,7 @@ WrappedView::~WrappedView()
 
 void WrappedView::ensure_ui()
 {
-  if (!_created)
+  if (!_created && _extgui)
   {
     const char *api{nullptr};
 #if MAC
@@ -48,6 +48,17 @@ void WrappedView::drop_ui()
   destroy_ui();
 }
 
+void WrappedView::disconnect()
+{
+  drop_ui();
+
+  _onReleaseAdditionalReferences = nullptr;
+  _onRunLoopChanged = nullptr;
+  _onDestroy = nullptr;
+  _extgui = nullptr;
+  _plugin = nullptr;
+}
+
 void WrappedView::destroy_ui()
 {
   if (_created) _extgui->destroy(_plugin);
@@ -68,6 +79,8 @@ void WrappedView::releaseAdditionalReferences()
 
 tresult PLUGIN_API WrappedView::isPlatformTypeSupported(FIDString type)
 {
+  if (!_extgui) return kResultFalse;
+
   static struct vst3_and_clap_match_types_t
   {
     const char *VST3;

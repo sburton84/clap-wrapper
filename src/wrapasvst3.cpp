@@ -211,6 +211,7 @@ void ClapAsVst3::tearDown()
   if (_plugin)
   {
     _os_attached.off();  // ensure we are detached
+    if (_wrappedview) _wrappedview->disconnect();
     stopAndDeactivate();
     _plugin->terminate();
     _plugin.reset();
@@ -785,6 +786,16 @@ tresult PLUGIN_API ClapAsVst3::setComponentState(IBStream * /*state*/)
 
 IPlugView *PLUGIN_API ClapAsVst3::createView(FIDString /*name*/)
 {
+  if (!_plugin) return nullptr;
+
+  // CLAP has one editor per plug-in. A view on screen keeps it, but one that the host has merely
+  // not released yet gives it up. This can wake the Linux helper, so it must not hold the lock.
+  if (_wrappedview)
+  {
+    if (_wrappedview->isAttached()) return nullptr;
+    _wrappedview->disconnect();
+  }
+
   // [main-thread] -- must not run while the Linux helper thread is inside this
   // plug-in's idle. \see _mainThreadLock
   std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);

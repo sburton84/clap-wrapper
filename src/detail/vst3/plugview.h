@@ -93,6 +93,13 @@ class WrappedView : public Steinberg::IPlugView,
 
   // wrapper needed interfaces
   bool request_resize(uint32_t width, uint32_t height);
+  bool isAttached() const
+  {
+    return _attached;
+  }
+  // Closes the editor and forgets the plug-in, because the host can keep the view for longer than
+  // either of them. Every call does nothing from then on.
+  void disconnect();
 
  private:
   void ensure_ui();
