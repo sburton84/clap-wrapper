@@ -212,8 +212,11 @@ bool LinuxHelper::anyoneWantsTicking() const
 
 void LinuxHelper::executeDefered()
 {
-  for (auto *p : _plugs)
+  // by index, because onIdle() can reach the host, which can attach or detach plug-ins
+  for (size_t i = 0; i < _plugs.size(); ++i)
   {
+    auto *const p = _plugs[i];
+
     // An object with a run loop is already being idled on the host's own main
     // thread; ticking it here too would give it two main threads.
     if (p && !p->hasOwnIdleSource()) p->onIdle();

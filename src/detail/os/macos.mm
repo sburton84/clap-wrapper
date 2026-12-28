@@ -58,9 +58,10 @@ void MacOSHelper::terminate()
 
 void MacOSHelper::executeDefered()
 {
-  for (auto p : _plugs)
+  // by index, because onIdle() can reach the host, which can attach or detach plug-ins
+  for (size_t i = 0; i < _plugs.size(); ++i)
   {
-    if (p) p->onIdle();
+    if (_plugs[i]) _plugs[i]->onIdle();
   }
 }
 

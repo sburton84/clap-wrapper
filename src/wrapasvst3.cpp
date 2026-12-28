@@ -181,6 +181,15 @@ ClapAsVst3::~ClapAsVst3()
 
 tresult PLUGIN_API ClapAsVst3::terminate()
 {
+  {
+    std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+    if (_mainThreadCalls)
+    {
+      _deferredTeardown = Teardown::Terminate;
+      return kResultOk;
+    }
+  }
+
   tearDown();
   return super::terminate();
 }
@@ -218,6 +227,20 @@ void ClapAsVst3::tearDown()
   _requestRestart = false;
 }
 
+void ClapAsVst3::finishDeferredTeardown()
+{
+  auto request = Teardown::None;
+  {
+    std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+    if (_mainThreadCalls) return;
+    request = std::exchange(_deferredTeardown, Teardown::None);
+  }
+
+  // without the lock, because terminate() detaches from the idle timer
+  if (request == Teardown::Terminate) terminate();
+  if (request == Teardown::Deactivate) setActive(false);
+}
+
 void ClapAsVst3::stopProcessing()
 {
   _processing = false;
@@ -234,6 +257,7 @@ void ClapAsVst3::stopAndDeactivate()
 {
   // waits for a block that is still being rendered
   ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
+  Clap::Raise inAudioCall(_mainThreadAudioCalls);
 
   // a host may deactivate the component without a setProcessing(false)
   if (_processing) stopProcessing();
@@ -255,58 +279,82 @@ void ClapAsVst3::stopAndDeactivate()
 
 tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
 {
-  // [main-thread] -- must not run while the Linux helper thread is inside this
-  // plug-in's idle. \see _mainThreadLock
-  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
-  if (!_plugin) return state ? kResultFalse : kResultOk;
-
-  if (state)
+  // the host may release this component from a callback
+  IPtr<ClapAsVst3> keepAlive(this);
+  tresult result = kResultOk;
   {
-    if (_active) return kResultFalse;
+    // [main-thread] -- must not run while the Linux helper thread is inside this
+    // plug-in's idle. \see _mainThreadLock
+    std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+    if (!_plugin) return state ? kResultFalse : kResultOk;
 
-    for (auto i = 0U; i < audioInputs.size(); ++i)
+    // called from inside our own flush() or activate(), which has to finish first
+    if (_mainThreadAudioCalls)
     {
-      _plugin->setBusActivation(true, i, audioInputs[i]->isActive());
+      if (state) return kResultFalse;
+      if (_deferredTeardown == Teardown::None) _deferredTeardown = Teardown::Deactivate;
+      return kResultOk;
     }
 
-    for (auto i = 0U; i < audioOutputs.size(); ++i)
+    Clap::Raise inCall(_mainThreadCalls);
+    if (state)
     {
-      _plugin->setBusActivation(false, i, audioOutputs[i]->isActive());
+      result = activate();
     }
-
+    else
     {
-      ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
-      if (!_plugin->activate()) return kResultFalse;
-
-      _gesturedparameters.reserve(8192);
-
-      _processAdapter = new Clap::ProcessAdapter();
-      _processAdapter->setupProcessing(
-          _plugin->_plugin, _plugin->_ext._params, this->audioInputs, this->audioOutputs,
-          this->_largestBlocksize, this->eventInputs.size(), this->eventOutputs.size(), parameters,
-          componentHandler, this, _gesturedparameters,
-          _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PRESSURE,
-          _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING);
-      _active = true;
+      stopAndDeactivate();
     }
-
-    // the freshly created ProcessAdapter needs the current bus activation states
-    updateAudioBusses();
-
-    if (_missedLatencyRequest)
-    {
-      // cleared here, not just in getLatencySamples(): a host that does not answer
-      // the restart by re-querying the latency would otherwise leave the flag set
-      // and get a fresh kLatencyChanged out of every later setActive(true).
-      _missedLatencyRequest = false;
-      latency_changed();
-    }
+    if (result == kResultOk) result = super::setActive(state);
   }
-  if (!state)
+
+  finishDeferredTeardown();
+  return result;
+}
+
+tresult ClapAsVst3::activate()
+{
+  if (_active) return kResultFalse;
+
+  for (auto i = 0U; i < audioInputs.size(); ++i)
   {
-    stopAndDeactivate();
+    _plugin->setBusActivation(true, i, audioInputs[i]->isActive());
   }
-  return super::setActive(state);
+
+  for (auto i = 0U; i < audioOutputs.size(); ++i)
+  {
+    _plugin->setBusActivation(false, i, audioOutputs[i]->isActive());
+  }
+
+  {
+    ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
+    Clap::Raise inAudioCall(_mainThreadAudioCalls);
+    if (!_plugin->activate()) return kResultFalse;
+
+    _gesturedparameters.reserve(8192);
+
+    _processAdapter = new Clap::ProcessAdapter();
+    _processAdapter->setupProcessing(
+        _plugin->_plugin, _plugin->_ext._params, this->audioInputs, this->audioOutputs,
+        this->_largestBlocksize, this->eventInputs.size(), this->eventOutputs.size(), parameters,
+        componentHandler, this, _gesturedparameters,
+        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PRESSURE,
+        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING);
+    _active = true;
+  }
+
+  // the freshly created ProcessAdapter needs the current bus activation states
+  updateAudioBusses();
+
+  if (_missedLatencyRequest)
+  {
+    // cleared here, not just in getLatencySamples(): a host that does not answer
+    // the restart by re-querying the latency would otherwise leave the flag set
+    // and get a fresh kLatencyChanged out of every later setActive(true).
+    _missedLatencyRequest = false;
+    latency_changed();
+  }
+  return kResultOk;
 }
 
 // Write silence into the host's output buffers. Used on the paths where CLAP
@@ -2037,16 +2085,30 @@ const char *ClapAsVst3::host_get_name()
 
 void ClapAsVst3::onIdle()
 {
-  if (!_plugin || !_plugin->_plugin) return;
+  // the host may release this component from a callback
+  IPtr<ClapAsVst3> keepAlive(this);
 
   // On the run loop path this is the host's own main thread and the lock is
   // uncontended. On the Linux helper thread it is not, so take it with
   // try_lock: the helper holds a module-wide lock while it idles, and blocking
   // here would stall every other instance behind whichever one the host is
   // currently inside. Anything skipped is picked up on the next tick.
-  std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
-  if (!mainThreadGuard.owns_lock()) return;
+  {
+    std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
+    if (!mainThreadGuard.owns_lock() || !_plugin) return;
 
+    // a callback below runs a message loop of its own
+    if (_mainThreadCalls) return;
+
+    Clap::Raise inCall(_mainThreadCalls);
+    serveRequests();
+  }
+
+  finishDeferredTeardown();
+}
+
+void ClapAsVst3::serveRequests()
+{
   // Makes clap_host_thread_check::is_main_thread() answer true for the
   // duration. The lock above is what earns that answer rather than merely
   // asserting it: while it is held, the thread the host calls the main thread
@@ -2139,7 +2201,7 @@ void ClapAsVst3::onIdle()
 
   // handling queued events
   queueEvent n;
-  while (_queueToUI.pop(n))
+  while (!isTerminating() && _queueToUI.pop(n))
   {
     switch (n._type)
     {
@@ -2159,6 +2221,9 @@ void ClapAsVst3::onIdle()
     }
   }
 
+  // once the host is done with this component, it gets no more calls
+  if (isTerminating()) return;
+
   // If the lock is taken or the request belongs to process(), the request stays for later. The
   // first test keeps this from ever touching the lock during playback.
   if (_requestedFlush && !processExchangesParameters())
@@ -2166,6 +2231,7 @@ void ClapAsVst3::onIdle()
     auto audioState = tryLockAudioState();
     if (audioState.owns_lock() && !processExchangesParameters())
     {
+      Clap::Raise inAudioCall(_mainThreadAudioCalls);
       _requestedFlush = false;
 
       // setup a ProcessAdapter just for flush with no audio
@@ -2186,11 +2252,15 @@ void ClapAsVst3::onIdle()
     }
   }
 
+  if (isTerminating()) return;
+
   if (_requestUICallback)
   {
     _requestUICallback = false;
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
   }
+
+  if (isTerminating()) return;
 
   if (_requestRestart)
   {
@@ -2217,10 +2287,11 @@ void ClapAsVst3::onIdle()
   if (!_iRunLoop)
 #endif
   {
-    // handling timerobjects
+    // handling timerobjects, by index because on_timer() can register another one
     auto now = os::getTickInMS();
-    for (auto &&to : _timersObjects)
+    for (size_t i = 0; i < _timersObjects.size() && !isTerminating(); ++i)
     {
+      auto &to = _timersObjects[i];
       if (to.period > 0 && to.nexttick < now)
       {
         to.nexttick = now + to.period;

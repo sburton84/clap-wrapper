@@ -478,6 +478,29 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   void stopAndDeactivate();
   void tearDown();
 
+  // The plug-in and the host can call back into each other, and the host may
+  // then deactivate, terminate or even release this component. The plug-in must
+  // not be pulled out from under its own stack frames, so such a request waits
+  // until the outermost call from onIdle() or setActive() has returned.
+  //
+  // All of these are guarded by _mainThreadLock.
+  enum class Teardown
+  {
+    None,
+    Deactivate,
+    Terminate
+  };
+  Teardown _deferredTeardown = Teardown::None;
+  bool isTerminating() const
+  {
+    return _deferredTeardown == Teardown::Terminate;
+  }
+  uint32_t _mainThreadCalls = 0;       // nested calls that can reach the host
+  uint32_t _mainThreadAudioCalls = 0;  // those among them that hold _processOrFlushLock
+  void finishDeferredTeardown();
+  tresult activate();
+  void serveRequests();
+
   // Held around everything that uses the plug-in's audio state: activate(),
   // start_processing(), process(), flush() and their counterparts. _active,
   // _processing and _processEverCalled only change while it is held.
