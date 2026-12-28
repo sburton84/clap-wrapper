@@ -405,6 +405,10 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
  private:
   std::vector<clap_id> _gesturedparameters;
   // from Clap::IAutomation
+  bool canQueueEdit() const override
+  {
+    return !_queueToUI.full();
+  }
   void onBeginEdit(clap_id id) override;
   void onPerformEdit(const clap_event_param_value_t *value) override;
   void onEndEdit(clap_id id) override;

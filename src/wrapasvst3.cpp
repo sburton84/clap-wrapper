@@ -259,7 +259,7 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     // suppress host parameter changes after reactivation
     for (auto id : _gesturedparameters)
     {
-      onEndEdit(id);
+      if (canQueueEdit()) onEndEdit(id);
     }
     _gesturedparameters.clear();
   }

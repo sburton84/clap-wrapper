@@ -7,6 +7,11 @@ namespace Clap
 class IAutomation
 {
  public:
+  // While this is false, an edit would be lost: refuse the plug-in's event, so that it can retry.
+  virtual bool canQueueEdit() const
+  {
+    return true;
+  }
   virtual void onBeginEdit(clap_id id) = 0;
   virtual void onPerformEdit(const clap_event_param_value_t *value) = 0;
   virtual void onEndEdit(clap_id id) = 0;

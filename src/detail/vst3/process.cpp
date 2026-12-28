@@ -788,8 +788,16 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
   }
 }
 
+static bool isEdit(const clap_event_header_t &event)
+{
+  return event.type == CLAP_EVENT_PARAM_VALUE || event.type == CLAP_EVENT_PARAM_GESTURE_BEGIN ||
+         event.type == CLAP_EVENT_PARAM_GESTURE_END;
+}
+
 bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
 {
+  if (isEdit(*event) && _automation && !_automation->canQueueEdit()) return false;
+
   switch (event->type)
   {
     case CLAP_EVENT_NOTE_ON:

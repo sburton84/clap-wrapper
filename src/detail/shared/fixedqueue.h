@@ -32,6 +32,11 @@ class fixedqueue
     _head = next;
     return true;
   }
+  // only the producer can rely on a false answer
+  inline bool full() const
+  {
+    return ((_head + 1) & _wrapMask) == _tail;
+  }
   inline bool pop(T &out)
   {
     if (_head == _tail)
