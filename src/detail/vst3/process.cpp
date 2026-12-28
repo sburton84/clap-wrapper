@@ -6,6 +6,7 @@
 
 #include "parameter.h"
 #include <algorithm>
+#include <numeric>
 
 #include <cmath>
 #include "../clap/automation.h"
@@ -34,11 +35,6 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
   _gesturedParameters = &gesturedParameters;
 
   _maxFrames = numSamples;
-  if (numSamples > 0)
-  {
-    _silent_input = std::make_unique<float[]>(numSamples);
-    _silent_output = std::make_unique<float[]>(numSamples);
-  }
 
   auto numInputs = (uint32_t)_audioinputs->size();
   auto numOutputs = (uint32_t)_audiooutputs->size();
@@ -93,6 +89,21 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
   {
     _output_ports = nullptr;
     _processData.audio_outputs = nullptr;
+  }
+
+  if (numSamples > 0)
+  {
+    const auto addChannels = [](size_t sum, const clap_audio_buffer_t &bus)
+    { return sum + bus.channel_count; };
+    const auto inChannels =
+        std::accumulate(_input_ports.get(), _input_ports.get() + numInputs, size_t(0), addChannels);
+    const auto outChannels =
+        std::accumulate(_output_ports.get(), _output_ports.get() + numOutputs, size_t(0), addChannels);
+
+    // Input channels can share their silence, but a plug-in may expect separate outputs.
+    _silent_input = std::make_unique<float[]>(numSamples);
+    _unused_output = std::make_unique<float[]>(numSamples * outChannels);
+    _channel_tables = std::make_unique<float *[]>(inChannels + outChannels);
   }
 
   _processData.in_events = &_in_events;
@@ -184,6 +195,24 @@ bool ProcessAdapter::carriesAudio(const Vst::ProcessData &data) const
   if (_audioinputs->empty() && _audiooutputs->empty()) return true;
 
   return hasChannels(data.inputs, data.numInputs) || hasChannels(data.outputs, data.numOutputs);
+}
+
+// VST3 lets a host pass null channels for an inactive bus, but CLAP has no such exception. Returns
+// a table without them, where each missing channel is \a stride samples after the last one.
+static float **replaceNullChannels(const Vst::AudioBusBuffers &bus, float **table, float *replacement,
+                                   uint32_t stride)
+{
+  auto *const channels = bus.channelBuffers32;
+  if (std::find(channels, channels + bus.numChannels, nullptr) == channels + bus.numChannels)
+  {
+    return channels;
+  }
+
+  for (int32 ch = 0; ch < bus.numChannels; ++ch)
+  {
+    table[ch] = channels[ch] ? channels[ch] : replacement + (size_t)ch * stride;
+  }
+  return table;
 }
 
 // this converts the ProcessContext data from VST to CLAP
@@ -441,13 +470,17 @@ bool ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
         _vstdata->symbolicSampleSize == Vst::kSample32 && (uint32_t)_vstdata->numSamples <= _maxFrames &&
         (size_t)_vstdata->numInputs == inbusses && (size_t)_vstdata->numOutputs == outbusses;
 
+    auto **table = _channel_tables.get();
     for (auto i = 0U; i < inbusses; ++i)
     {
       // a host may provide fewer busses than we declared; treat a missing bus like a channel mismatch
+      const auto channels = _input_ports[i].channel_count;
       if (_vstdata->inputs && i < (uint32_t)_vstdata->numInputs &&
-          _vstdata->inputs[i].numChannels == (Steinberg::int32)_input_ports[i].channel_count)
+          _vstdata->inputs[i].numChannels == (Steinberg::int32)channels &&
+          (_vstdata->inputs[i].channelBuffers32 || channels == 0))
       {
-        _input_ports[i].data32 = _vstdata->inputs[i].channelBuffers32;
+        _input_ports[i].data32 = replaceNullChannels(_vstdata->inputs[i], table, _silent_input.get(), 0);
+        table += channels;
       }
       else
       {
@@ -455,12 +488,18 @@ bool ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
       }
     }
 
+    auto *unused = _unused_output.get();
     for (auto i = 0U; i < outbusses; ++i)
     {
+      const auto channels = _output_ports[i].channel_count;
       if (_vstdata->outputs && i < (uint32_t)_vstdata->numOutputs &&
-          _vstdata->outputs[i].numChannels == (Steinberg::int32)_output_ports[i].channel_count)
+          _vstdata->outputs[i].numChannels == (Steinberg::int32)channels &&
+          (_vstdata->outputs[i].channelBuffers32 || channels == 0))
       {
-        _output_ports[i].data32 = _vstdata->outputs[i].channelBuffers32;
+        _output_ports[i].data32 = replaceNullChannels(_vstdata->outputs[i], table, unused, _maxFrames);
+        table += channels;
+        unused += (size_t)channels * _maxFrames;
+
         // the host may still have the flags of an earlier block in here
         _vstdata->outputs[i].silenceFlags = 0;
       }

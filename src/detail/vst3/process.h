@@ -129,8 +129,10 @@ class ProcessAdapter
   clap_output_events_t _out_events = {};
 
   uint32_t _maxFrames = 0;
+  // stand-ins for the null channels of inactive busses
   std::unique_ptr<float[]> _silent_input;
-  std::unique_ptr<float[]> _silent_output;
+  std::unique_ptr<float[]> _unused_output;
+  std::unique_ptr<float *[]> _channel_tables;
 
   clap_process_t _processData = {-1, 0, &_transport, nullptr, nullptr, 0, 0, &_in_events, &_out_events};
 
