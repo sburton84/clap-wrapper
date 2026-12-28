@@ -36,10 +36,8 @@ void WrappedView::ensure_ui()
     api = CLAP_WINDOW_API_X11;
 #endif
 
-    if (_extgui->is_api_supported(_plugin, api, false)) _extgui->create(_plugin, api, false);
-
-    _created = true;
-    _everCreated = true;
+    _created = _extgui->is_api_supported(_plugin, api, false) && _extgui->create(_plugin, api, false);
+    _everCreated |= _created;
   }
 }
 
@@ -109,7 +107,11 @@ tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
 #endif
 
   ensure_ui();
-  _extgui->set_parent(_plugin, &_window);
+  if (!_created || !_extgui->set_parent(_plugin, &_window))
+  {
+    destroy_ui();
+    return kResultFalse;
+  }
   _attached = true;
   if (_extgui->can_resize(_plugin))
   {
@@ -122,7 +124,11 @@ tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
     }
     _extgui->set_size(_plugin, w, h);
   }
-  _extgui->show(_plugin);
+  if (!_extgui->show(_plugin))
+  {
+    destroy_ui();
+    return kResultFalse;
+  }
   return kResultOk;
 }
 
@@ -158,7 +164,7 @@ tresult PLUGIN_API WrappedView::getSize(ViewRect *size)
   if (size)
   {
     uint32_t w, h;
-    if (_extgui->get_size(_plugin, &w, &h))
+    if (_created && _extgui->get_size(_plugin, &w, &h))
     {
       size->right = size->left + w;
       size->bottom = size->top + h;
@@ -246,12 +252,14 @@ tresult PLUGIN_API WrappedView::setFrame(IPlugFrame *frame)
 tresult PLUGIN_API WrappedView::canResize()
 {
   ensure_ui();
-  return _extgui->can_resize(_plugin) ? kResultOk : kResultFalse;
+  return _created && _extgui->can_resize(_plugin) ? kResultOk : kResultFalse;
 }
 
 tresult PLUGIN_API WrappedView::checkSizeConstraint(ViewRect *rect)
 {
   ensure_ui();
+  if (!_created) return kResultFalse;
+
   uint32_t w = rect->getWidth();
   uint32_t h = rect->getHeight();
   if (_extgui->adjust_size(_plugin, &w, &h))
@@ -278,7 +286,7 @@ bool WrappedView::request_resize(uint32_t width, uint32_t height)
 tresult WrappedView::setContentScaleFactor(IPlugViewContentScaleSupport::ScaleFactor factor)
 {
   ensure_ui();
-  if (_extgui->set_scale(_plugin, factor))
+  if (_created && _extgui->set_scale(_plugin, factor))
   {
     return kResultOk;
   }
