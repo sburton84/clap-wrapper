@@ -151,6 +151,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
     , _os_attached([this] { os::attach(this); }, [this] { os::detach(this); })
   {
   }
+  ~ClapAsVst3() override;
 
   //---from IComponent-----------------------
   tresult PLUGIN_API initialize(FUnknown *context) override;
@@ -470,6 +471,12 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   std::atomic<bool> _processEverCalled{false};
   std::atomic_bool _requestedFlush = false;
+
+  // [holding _processOrFlushLock]
+  void stopProcessing();
+  // [main-thread] These bring the plug-in down from whatever state it is in.
+  void stopAndDeactivate();
+  void tearDown();
 
   // Held around everything that uses the plug-in's audio state: activate(),
   // start_processing(), process(), flush() and their counterparts. _active,

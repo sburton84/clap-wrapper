@@ -170,7 +170,19 @@ tresult PLUGIN_API ClapAsVst3::initialize(FUnknown *context)
   return result;
 }
 
+ClapAsVst3::~ClapAsVst3()
+{
+  // a host may release a component that it never terminated
+  tearDown();
+}
+
 tresult PLUGIN_API ClapAsVst3::terminate()
+{
+  tearDown();
+  return super::terminate();
+}
+
+void ClapAsVst3::tearDown()
 {
   vst3HostApplication.reset();
 
@@ -187,20 +199,61 @@ tresult PLUGIN_API ClapAsVst3::terminate()
   if (_plugin)
   {
     _os_attached.off();  // ensure we are detached
-    if (_active)
-    {
-      // HOST has misbehaved
-      _plugin->deactivate();
-    }
+    stopAndDeactivate();
     _plugin->terminate();
     _plugin.reset();
   }
 
-  return super::terminate();
+  // the host may initialize this component again
+  queueEvent stale;
+  while (_queueToUI.pop(stale))
+  {
+  }
+  _timersObjects.clear();
+  _requestedFlush = false;
+  _requestUICallback = false;
+  _requestRestart = false;
+}
+
+void ClapAsVst3::stopProcessing()
+{
+  _processing = false;
+  _plugin->stop_processing();
+
+  // VST3 has no specific reset - but it should happen when setprocessing is being called
+  // https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/Workflow+Diagrams/Audio+Processor+Call+Sequence.html
+  _plugin->reset();
+
+  _processEverCalled = false;
+}
+
+void ClapAsVst3::stopAndDeactivate()
+{
+  // waits for a block that is still being rendered
+  ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
+
+  // a host may deactivate the component without a setProcessing(false)
+  if (_processing) stopProcessing();
+  if (_active) _plugin->deactivate();
+  _active = false;
+
+  delete _processAdapter;
+  _processAdapter = nullptr;
+
+  // if the plugin didn't emit GESTURE_END for parameters still being edited,
+  // end those edits towards the host now - otherwise the stale ids would
+  // suppress host parameter changes after reactivation
+  for (auto id : _gesturedparameters)
+  {
+    if (canQueueEdit()) onEndEdit(id);
+  }
+  _gesturedparameters.clear();
 }
 
 tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
 {
+  if (!_plugin) return state ? kResultFalse : kResultOk;
+
   if (state)
   {
     if (_active) return kResultFalse;
@@ -248,25 +301,7 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
   if (!state)
   {
     _os_attached.off();
-
-    // waits for a block that is still being rendered
-    ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
-    if (_active)
-    {
-      _plugin->deactivate();
-    }
-    _active = false;
-    delete _processAdapter;
-    _processAdapter = nullptr;
-
-    // if the plugin didn't emit GESTURE_END for parameters still being edited,
-    // end those edits towards the host now - otherwise the stale ids would
-    // suppress host parameter changes after reactivation
-    for (auto id : _gesturedparameters)
-    {
-      if (canQueueEdit()) onEndEdit(id);
-    }
-    _gesturedparameters.clear();
+    stopAndDeactivate();
   }
   return super::setActive(state);
 }
@@ -548,17 +583,7 @@ tresult PLUGIN_API ClapAsVst3::setProcessing(TBool state)
   }
   else
   {
-    if (_processing)
-    {
-      _processing = false;
-      _plugin->stop_processing();
-
-      // VST3 has no specific reset - but it should happen when setprocessing is being called
-      // https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/Workflow+Diagrams/Audio+Processor+Call+Sequence.html
-      _plugin->reset();
-
-      _processEverCalled = false;
-    }
+    if (_processing) stopProcessing();
   }
   return result;
 }
