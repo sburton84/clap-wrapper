@@ -165,6 +165,9 @@ tresult PLUGIN_API ClapAsVst3::initialize(FUnknown *context)
     // Clap::Plugin::initialize() sets parameters up only for a CLAP with a params extension,
     // but the IMidiMapping parameters and the preset list are built there too.
     if (result == kResultOk && !_plugin->_ext._params) setupParameters(_plugin->_plugin, nullptr);
+
+    // From here on the plug-in may ask for a callback, a flush or a timer, active or not.
+    if (result == kResultOk) _os_attached.on();
   }
 
   return result;
@@ -252,6 +255,9 @@ void ClapAsVst3::stopAndDeactivate()
 
 tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
 {
+  // [main-thread] -- must not run while the Linux helper thread is inside this
+  // plug-in's idle. \see _mainThreadLock
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   if (!_plugin) return state ? kResultFalse : kResultOk;
 
   if (state)
@@ -295,12 +301,9 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _missedLatencyRequest = false;
       latency_changed();
     }
-
-    _os_attached.on();
   }
   if (!state)
   {
-    _os_attached.off();
     stopAndDeactivate();
   }
   return super::setActive(state);
@@ -1918,9 +1921,8 @@ void ClapAsVst3::request_process()
 {
   // Nothing VST3 can do with this. IComponentHandler has no "start pulling me"
   // and the host alone decides when process() runs, so there is no honest
-  // wake here -- and no flush fallback either: onIdle() only runs while the
-  // component is active (os::attach lives in setActive), and while it is
-  // active the parameter flush belongs to the audio thread.
+  // wake here. A plug-in that only wants to exchange parameters can use
+  // clap_host_params.request_flush(), which onIdle() serves.
 }
 
 void ClapAsVst3::request_callback()
@@ -2164,9 +2166,17 @@ void ClapAsVst3::onIdle()
       Clap::ProcessAdapter pa;
       pa.setupProcessing(_plugin->_plugin, _plugin->_ext._params, audioInputs, audioOutputs, 0, 0, 0,
                          this->parameters, componentHandler, this, _gesturedparameters, false, false);
-      auto thisFn = _plugin->AlwaysAudioThread();  // just to pacify the clap-helper
 
-      pa.flush();
+      // flush() is [active ? audio-thread : main-thread]
+      if (_active)
+      {
+        auto thisFn = _plugin->AlwaysAudioThread();
+        pa.flush();
+      }
+      else
+      {
+        pa.flush();
+      }
     }
   }
 
