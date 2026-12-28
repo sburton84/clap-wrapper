@@ -612,18 +612,13 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
           n.noteexpression.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
           n.noteexpression.header.time = vstevent.sampleOffset;
           n.noteexpression.header.size = sizeof(clap_event_note_expression);
+          // the event names its own key and channel, and a host may leave out the note id
           n.noteexpression.note_id = vstevent.polyPressure.noteId;
-          for (auto &i : _activeNotes)
-          {
-            if (i.used && i.note_id == vstevent.polyPressure.noteId)
-            {
-              n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
-              n.noteexpression.port_index = i.port_index;
-              n.noteexpression.key = i.key;  // should be the same as vstevent.polyPressure.pitch
-              n.noteexpression.channel = i.channel;
-              n.noteexpression.value = vstevent.polyPressure.pressure;
-            }
-          }
+          n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
+          n.noteexpression.port_index = 0;
+          n.noteexpression.key = vstevent.polyPressure.pitch;
+          n.noteexpression.channel = vstevent.polyPressure.channel;
+          n.noteexpression.value = vstevent.polyPressure.pressure;
           _eventindices.push_back(_events.size());
           _events.push_back(n);
         }
