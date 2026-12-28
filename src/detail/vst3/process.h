@@ -71,7 +71,10 @@ class ProcessAdapter
                        Steinberg::Vst::IComponentHandler *componenthandler, IAutomation *automation,
                        std::vector<clap_id> &gesturedParameters, bool enablePolyPressure,
                        bool supportsTuningNoteExpression);
-  void process(Steinberg::Vst::ProcessData &data);
+  // Returns false if the plug-in did not render the audio block. The output is undefined then.
+  bool process(Steinberg::Vst::ProcessData &data);
+  // False for a call that only carries parameters: no frames, or no channels on any bus.
+  bool carriesAudio(const Steinberg::Vst::ProcessData &data) const;
   void flush();
   void processOutputParams(Steinberg::Vst::ProcessData &data);
   void activateAudioBus(Steinberg::Vst::BusDirection dir, Steinberg::int32 index,
@@ -123,6 +126,7 @@ class ProcessAdapter
   clap_input_events_t _in_events = {};
   clap_output_events_t _out_events = {};
 
+  uint32_t _maxFrames = 0;
   std::unique_ptr<float[]> _silent_input;
   std::unique_ptr<float[]> _silent_output;
 

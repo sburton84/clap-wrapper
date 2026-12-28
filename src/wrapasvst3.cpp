@@ -268,13 +268,17 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
 
 // Write silence into the host's output buffers. Used on the paths where CLAP
 // forbids process() - an inactive plugin, or one whose start_processing()
-// returned false. The host does not have to clear the buffers it hands us and
-// not every host honours the kResultFalse out of setProcessing(), so leaving
-// them untouched would repeat whatever the last rendered block left behind.
+// returned false - and for blocks that could not be rendered. The host does not
+// have to clear the buffers it hands us and not every host honours the
+// kResultFalse out of setProcessing(), so leaving them untouched would repeat
+// whatever the last rendered block left behind.
 static void silenceOutputBuffers(Steinberg::Vst::ProcessData &data)
 {
-  if (data.symbolicSampleSize != Steinberg::Vst::kSample32) return;
   if (data.numSamples <= 0 || !data.outputs) return;
+
+  // the tables for both sample sizes share one union
+  const size_t sampleSize =
+      data.symbolicSampleSize == Steinberg::Vst::kSample64 ? sizeof(double) : sizeof(float);
 
   for (Steinberg::int32 bus = 0; bus < data.numOutputs; ++bus)
   {
@@ -284,7 +288,7 @@ static void silenceOutputBuffers(Steinberg::Vst::ProcessData &data)
     for (Steinberg::int32 ch = 0; ch < out.numChannels; ++ch)
     {
       if (out.channelBuffers32[ch])
-        memset(out.channelBuffers32[ch], 0, sizeof(float) * (size_t)data.numSamples);
+        memset(out.channelBuffers32[ch], 0, sampleSize * (size_t)data.numSamples);
     }
     out.silenceFlags = (out.numChannels >= 64) ? ~Steinberg::uint64(0)
                                                : ((Steinberg::uint64(1) << out.numChannels) - 1);
@@ -305,7 +309,11 @@ tresult PLUGIN_API ClapAsVst3::process(Vst::ProcessData &data)
 
   // FIXME: At this transition we probably need to be careful that we aren't in a flush
   _processEverCalled = true;
-  this->_processAdapter->process(data);
+  if (!this->_processAdapter->process(data))
+  {
+    silenceOutputBuffers(data);
+    return kResultFalse;
+  }
   return kResultOk;
 }
 

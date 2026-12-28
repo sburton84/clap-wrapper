@@ -33,6 +33,7 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
   _automation = automation;
   _gesturedParameters = &gesturedParameters;
 
+  _maxFrames = numSamples;
   if (numSamples > 0)
   {
     _silent_input = std::make_unique<float[]>(numSamples);
@@ -165,8 +166,27 @@ void ProcessAdapter::flush()
   }
 }
 
+static bool hasChannels(const Vst::AudioBusBuffers *busses, int32 count)
+{
+  // a missing table is malformed audio, not a parameter flush
+  if (!busses) return count > 0;
+
+  return std::any_of(busses, busses + count,
+                     [](const Vst::AudioBusBuffers &bus) { return bus.numChannels > 0; });
+}
+
+bool ProcessAdapter::carriesAudio(const Vst::ProcessData &data) const
+{
+  if (data.numSamples <= 0) return false;
+
+  // a note effect renders blocks without any bus
+  if (_audioinputs->empty() && _audiooutputs->empty()) return true;
+
+  return hasChannels(data.inputs, data.numInputs) || hasChannels(data.outputs, data.numOutputs);
+}
+
 // this converts the ProcessContext data from VST to CLAP
-void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
+bool ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
 {
   // remember the ProcessData pointer during process
   _vstdata = &data;
@@ -401,12 +421,19 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
 
   sortEventIndices();
 
-  bool doProcess = true;
+  bool rendered = true;
 
   if (_vstdata->numSamples > 0)
   {
     // setting the buffers
     auto inbusses = _audioinputs->size();
+    auto outbusses = _audiooutputs->size();
+
+    // the plug-in was activated for 32 bit blocks of a limited size
+    bool doProcess =
+        _vstdata->symbolicSampleSize == Vst::kSample32 && (uint32_t)_vstdata->numSamples <= _maxFrames &&
+        (size_t)_vstdata->numInputs == inbusses && (size_t)_vstdata->numOutputs == outbusses;
+
     for (auto i = 0U; i < inbusses; ++i)
     {
       // a host may provide fewer busses than we declared; treat a missing bus like a channel mismatch
@@ -421,13 +448,14 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
       }
     }
 
-    auto outbusses = _audiooutputs->size();
     for (auto i = 0U; i < outbusses; ++i)
     {
       if (_vstdata->outputs && i < (uint32_t)_vstdata->numOutputs &&
           _vstdata->outputs[i].numChannels == (Steinberg::int32)_output_ports[i].channel_count)
       {
         _output_ports[i].data32 = _vstdata->outputs[i].channelBuffers32;
+        // the host may still have the flags of an earlier block in here
+        _vstdata->outputs[i].silenceFlags = 0;
       }
       else
       {
@@ -435,9 +463,12 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
       }
     }
     if (doProcess)
-      _plugin->process(_plugin, &_processData);
+    {
+      rendered = _plugin->process(_plugin, &_processData) != CLAP_PROCESS_ERROR;
+    }
     else
     {
+      rendered = !carriesAudio(data);
       if (_ext_params)
       {
         _ext_params->flush(_plugin, _processData.in_events, _processData.out_events);
@@ -459,6 +490,7 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
   processOutputParams(data);
 
   _vstdata = nullptr;
+  return rendered;
 }
 
 void ProcessAdapter::processOutputParams(Steinberg::Vst::ProcessData &data)
