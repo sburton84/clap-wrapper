@@ -97,6 +97,7 @@ class WrappedView : public Steinberg::IPlugView,
  private:
   void ensure_ui();
   void drop_ui();
+  void destroy_ui();
   void releaseAdditionalReferences();
   const clap_plugin_t *_plugin = nullptr;
   const clap_plugin_gui_t *_extgui = nullptr;
@@ -106,6 +107,7 @@ class WrappedView : public Steinberg::IPlugView,
   IPlugFrame *_plugFrame = nullptr;
   ViewRect _rect = {0, 0, 0, 0};
   bool _created = false;
+  bool _everCreated = false;
   bool _attached = false;
 
 #if LIN

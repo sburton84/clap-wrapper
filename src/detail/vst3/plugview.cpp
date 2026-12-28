@@ -39,29 +39,22 @@ void WrappedView::ensure_ui()
     if (_extgui->is_api_supported(_plugin, api, false)) _extgui->create(_plugin, api, false);
 
     _created = true;
+    _everCreated = true;
   }
 }
 
 void WrappedView::drop_ui()
 {
-  if (_created)
-  {
-    releaseAdditionalReferences();
-    _attached = false;
-    if (_onDestroy)
-    {
-      _onDestroy(true);
-    }
-    _extgui->destroy(_plugin);
-    _created = false;
-  }
-  else
-  {
-    if (_onDestroy)
-    {
-      _onDestroy(false);
-    }
-  }
+  if (_everCreated) releaseAdditionalReferences();
+  if (_onDestroy) _onDestroy(_everCreated);
+  destroy_ui();
+}
+
+void WrappedView::destroy_ui()
+{
+  if (_created) _extgui->destroy(_plugin);
+  _created = false;
+  _attached = false;
 }
 
 void WrappedView::releaseAdditionalReferences()
@@ -136,7 +129,10 @@ tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
 tresult PLUGIN_API WrappedView::removed()
 {
   releaseAdditionalReferences();
-  _attached = false;
+
+  // The host is about to destroy the parent window, and CLAP can not detach an editor from it.
+  // The next attached() creates a new one.
+  destroy_ui();
   _window.ptr = nullptr;
   return kResultOk;
 }
