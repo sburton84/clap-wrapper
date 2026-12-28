@@ -90,6 +90,7 @@ class ProcessAdapter
 
  private:
   void sortEventIndices();
+  void pushEvent(const clap_multi_event_t &event);
   void processInputEvents(Steinberg::Vst::IEventList *eventlist);
 
   bool enqueueOutputEvent(const clap_event_header_t *event);
@@ -118,7 +119,8 @@ class ProcessAdapter
     int16_t channel;  // 0..15
     int16_t key;      // 0..127
   };
-  std::vector<ActiveNote> _activeNotes;
+  std::vector<ActiveNote> _activeNotes;  // of fixed size
+  size_t _oldestNote = 0;
 
   std::unique_ptr<clap_audio_buffer_t[]> _input_ports;
   std::unique_ptr<clap_audio_buffer_t[]> _output_ports;
@@ -136,6 +138,7 @@ class ProcessAdapter
 
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
+  bool _tooManyEvents = false;
 
   // owns output SysEx payloads: the host reads them after process() returns
   ClapWrapper::detail::shared::SysExBufferPool _sysexOutBuffers;

@@ -114,7 +114,8 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
 
   _out_events.ctx = this;
 
-  _activeNotes.reserve(32);
+  _activeNotes.assign(64, ActiveNote{});
+  _oldestNote = 0;
   _sysexOutBuffers.prepare(16);
 
   _supportsPolyPressure = enablePolyPressure;
@@ -292,6 +293,7 @@ bool ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
   // always clear
   _events.clear();
   _eventindices.clear();
+  _tooManyEvents = false;
 
   processInputEvents(_vstdata->inputEvents);
 
@@ -380,8 +382,7 @@ bool ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
                 break;
             }
 
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
+            pushEvent(n);
           }
         }
         else
@@ -411,12 +412,18 @@ bool ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
             n.param.key = -1;
 
             n.param.value = param->asClapValue(value);
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
+            pushEvent(n);
           }
         }
       }
     }
+  }
+
+  // rendering without some of the events would leave notes hanging
+  if (_tooManyEvents)
+  {
+    _vstdata = nullptr;
+    return false;
   }
 
   sortEventIndices();
@@ -546,6 +553,19 @@ void ProcessAdapter::sortEventIndices()
             });
 }
 
+void ProcessAdapter::pushEvent(const clap_multi_event_t &event)
+{
+  // growing would allocate on the audio thread
+  if (_events.size() == _events.capacity())
+  {
+    _tooManyEvents = true;
+    return;
+  }
+
+  _eventindices.push_back(_events.size());
+  _events.push_back(event);
+}
+
 void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
 {
   if (eventlist)
@@ -569,8 +589,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
           n.note.port_index = 0;
           n.note.velocity = vstevent.noteOn.velocity;
           n.note.key = vstevent.noteOn.pitch;
-          _eventindices.push_back(_events.size());
-          _events.push_back(n);
+          pushEvent(n);
           addToActiveNotes(&n.note);
 
           // CLAP doesn't support note-on retuning but does support note expressions so
@@ -594,8 +613,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
             // VST3 Tuning is float in cents. We are in semitones. So
             n.noteexpression.value = vstevent.noteOn.tuning * 0.01;
             n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
+            pushEvent(n);
           }
         }
         if (vstevent.type == Vst::Event::kNoteOffEvent)
@@ -611,8 +629,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
           n.note.port_index = 0;
           n.note.velocity = vstevent.noteOff.velocity;
           n.note.key = vstevent.noteOff.pitch;
-          _eventindices.push_back(_events.size());
-          _events.push_back(n);
+          pushEvent(n);
         }
         if (vstevent.type == Vst::Event::kDataEvent)
         {
@@ -627,8 +644,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
             n.sysex.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
             n.sysex.header.time = vstevent.sampleOffset;
             n.sysex.header.size = sizeof(n.sysex);
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
+            pushEvent(n);
           }
           else
           {
@@ -651,8 +667,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
           n.noteexpression.key = vstevent.polyPressure.pitch;
           n.noteexpression.channel = vstevent.polyPressure.channel;
           n.noteexpression.value = vstevent.polyPressure.pressure;
-          _eventindices.push_back(_events.size());
-          _events.push_back(n);
+          pushEvent(n);
         }
         else if (vstevent.type == Vst::Event::kPolyPressureEvent)
         {
@@ -679,8 +694,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
             n.midi.data[1] = key;
             n.midi.data[2] = vstevent.polyPressure.pressure * 127.0;
 
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
+            pushEvent(n);
           }
         }
         if (vstevent.type == Vst::Event::kNoteExpressionValueEvent)
@@ -726,8 +740,7 @@ void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
                 default:
                   continue;
               }
-              _eventindices.push_back(_events.size());
-              _events.push_back(n);
+              pushEvent(n);
             }
           }
         }
@@ -946,19 +959,28 @@ bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
 
 void ProcessAdapter::addToActiveNotes(const clap_event_note *note)
 {
-  for (auto &i : _activeNotes)
+  const auto isSameNote = [note](const ActiveNote &i)
   {
-    if (!i.used)
-    {
-      i.note_id = note->note_id;
-      i.port_index = note->port_index;
-      i.channel = note->channel;
-      i.key = note->key;
-      i.used = true;
-      return;
-    }
+    if (!i.used || i.note_id != note->note_id) return false;
+    return i.note_id >= 0 ||
+           (i.port_index == note->port_index && i.channel == note->channel && i.key == note->key);
+  };
+
+  // A plug-in does not have to report NOTE_END, so entries can outlive their note. Reuse the
+  // entry of a repeated note, a free one or the oldest, but never grow on the audio thread.
+  auto entry = std::find_if(_activeNotes.begin(), _activeNotes.end(), isSameNote);
+  if (entry == _activeNotes.end())
+  {
+    entry = std::find_if(_activeNotes.begin(), _activeNotes.end(),
+                         [](const ActiveNote &i) { return !i.used; });
   }
-  _activeNotes.emplace_back(ActiveNote{true, note->note_id, note->port_index, note->channel, note->key});
+  if (entry == _activeNotes.end())
+  {
+    entry = _activeNotes.begin() + _oldestNote;
+    _oldestNote = (_oldestNote + 1) % _activeNotes.size();
+  }
+
+  *entry = {true, note->note_id, note->port_index, note->channel, note->key};
 }
 
 void ProcessAdapter::removeFromActiveNotes(const clap_event_note *note)
