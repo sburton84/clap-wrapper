@@ -464,14 +464,31 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   std::unique_ptr<clap_track_info_t> _trackInfo;
 
   // plugin state
-  bool _active = false;
+  std::atomic<bool> _active{false};
   os::State _os_attached;
-  bool _processing = false;
+  std::atomic<bool> _processing{false};
 
   std::atomic<bool> _processEverCalled{false};
-  std::mutex _processingLock;
   std::atomic_bool _requestedFlush = false;
+
+  // Held around everything that uses the plug-in's audio state: activate(),
+  // start_processing(), process(), flush() and their counterparts. _active,
+  // _processing and _processEverCalled only change while it is held.
+  //
+  // process() and setProcessing() must never wait for it, because its owner may
+  // be a UI thread that is not running. They give up instead: process() leaves
+  // a silent block and setProcessing() reports a failure.
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
+  std::unique_lock<ClapWrapper::detail::shared::SpinLock> tryLockAudioState()
+  {
+    return {_processOrFlushLock, std::try_to_lock};
+  }
+
+  // The audio thread exchanges the parameters itself once it has called process()
+  bool processExchangesParameters() const
+  {
+    return _processing && _processEverCalled;
+  }
 
   std::atomic_bool _requestUICallback = false;
   std::atomic_bool _requestRestart = false;

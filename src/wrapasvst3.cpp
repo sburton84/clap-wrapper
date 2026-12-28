@@ -215,18 +215,21 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->setBusActivation(false, i, audioOutputs[i]->isActive());
     }
 
-    if (!_plugin->activate()) return kResultFalse;
+    {
+      ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
+      if (!_plugin->activate()) return kResultFalse;
 
-    _gesturedparameters.reserve(8192);
+      _gesturedparameters.reserve(8192);
 
-    _active = true;
-    _processAdapter = new Clap::ProcessAdapter();
-    _processAdapter->setupProcessing(
-        _plugin->_plugin, _plugin->_ext._params, this->audioInputs, this->audioOutputs,
-        this->_largestBlocksize, this->eventInputs.size(), this->eventOutputs.size(), parameters,
-        componentHandler, this, _gesturedparameters,
-        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PRESSURE,
-        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING);
+      _processAdapter = new Clap::ProcessAdapter();
+      _processAdapter->setupProcessing(
+          _plugin->_plugin, _plugin->_ext._params, this->audioInputs, this->audioOutputs,
+          this->_largestBlocksize, this->eventInputs.size(), this->eventOutputs.size(), parameters,
+          componentHandler, this, _gesturedparameters,
+          _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PRESSURE,
+          _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING);
+      _active = true;
+    }
 
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
@@ -246,6 +249,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
   {
     _os_attached.off();
 
+    // waits for a block that is still being rendered
+    ClapWrapper::detail::shared::SpinLockGuard audioState(_processOrFlushLock);
     if (_active)
     {
       _plugin->deactivate();
@@ -297,20 +302,26 @@ static void silenceOutputBuffers(Steinberg::Vst::ProcessData &data)
 
 tresult PLUGIN_API ClapAsVst3::process(Vst::ProcessData &data)
 {
+  auto audioState = tryLockAudioState();
+  if (!audioState.owns_lock())
+  {
+    silenceOutputBuffers(data);
+    return kResultFalse;
+  }
   if (!_active || !_processing)
   {
     silenceOutputBuffers(data);
     return kNotInitialized;
   }
 
-  ClapWrapper::detail::shared::SpinLockGuard spinLock(_processOrFlushLock);
-
   auto thisFn = _plugin->AlwaysAudioThread();
-
-  // FIXME: At this transition we probably need to be careful that we aren't in a flush
   _processEverCalled = true;
+
+  // this serves every flush requested so far, but not one that the plug-in requests meanwhile
+  const bool flushRequested = _requestedFlush.exchange(false);
   if (!this->_processAdapter->process(data))
   {
+    if (flushRequested) _requestedFlush = true;
     silenceOutputBuffers(data);
     return kResultFalse;
   }
@@ -513,7 +524,10 @@ tresult PLUGIN_API ClapAsVst3::setupProcessing(Vst::ProcessSetup &newSetup)
 }
 tresult PLUGIN_API ClapAsVst3::setProcessing(TBool state)
 {
-  std::lock_guard x(_processingLock);
+  auto audioState = tryLockAudioState();
+  if (!audioState.owns_lock()) return kResultFalse;
+  if (!_active) return state ? kResultFalse : kResultOk;
+
   tresult result = kResultOk;
 
   if (state)
@@ -2065,6 +2079,7 @@ void ClapAsVst3::onIdle()
       {
         // process() decodes the selector against stepCount and min/max_value on
         // the audio thread, so exclude it for the field writes and nothing else.
+        // A block that starts meanwhile is silent.
         ClapWrapper::detail::shared::SpinLockGuard growLock(_processOrFlushLock);
         selector->resizePresetSelector((int32_t)presetCount);
       }
@@ -2111,16 +2126,15 @@ void ClapAsVst3::onIdle()
     }
   }
 
-  if (_requestedFlush)
+  // If the lock is taken or the request belongs to process(), the request stays for later. The
+  // first test keeps this from ever touching the lock during playback.
+  if (_requestedFlush && !processExchangesParameters())
   {
-    // Lock against ::process with a spin lock
-    ClapWrapper::detail::shared::SpinLockGuard everLock(_processOrFlushLock);
-    // Lock against setProcess with a mutex
-    std::lock_guard lock(_processingLock);
-
-    _requestedFlush = false;
-    if (!_processing || !_processEverCalled)
+    auto audioState = tryLockAudioState();
+    if (audioState.owns_lock() && !processExchangesParameters())
     {
+      _requestedFlush = false;
+
       // setup a ProcessAdapter just for flush with no audio
       Clap::ProcessAdapter pa;
       pa.setupProcessing(_plugin->_plugin, _plugin->_ext._params, audioInputs, audioOutputs, 0, 0, 0,
