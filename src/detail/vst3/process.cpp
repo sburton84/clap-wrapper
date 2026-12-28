@@ -366,12 +366,15 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
         }
         else
         {
+          // The points describe a curve through the block, and CLAP can carry all of it.
           auto nums = k->getPointCount();
 
           Vst::ParamValue value;
           int32 offset;
-          if (k->getPoint(nums - 1, offset, value) == kResultOk)
+          for (decltype(nums) point = 0; point < nums; ++point)
           {
+            if (k->getPoint(point, offset, value) != kResultOk) continue;
+
             clap_multi_event_t n;
             n.param.header.type = CLAP_EVENT_PARAM_VALUE;
             n.param.header.flags = 0;
